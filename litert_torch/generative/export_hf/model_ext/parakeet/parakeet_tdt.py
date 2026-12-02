@@ -15,11 +15,47 @@
 
 """Wrapper for ParakeetTDT to compute logits."""
 
+import dataclasses
 import os
 
 from litert_torch.generative.export_hf.core.speech import asr_model
 import numpy as np
 import torch
+
+# Encoder feature width the LiteRT-LM TDT decoder assumes: it derives the frame
+# count as `encoder_elements / 1024` (`kNumFeatures` in tdt_decoder.cc).
+# Encoders that are narrower (e.g. parakeet-tdt_ctc-110m: 512) are therefore
+# zero-padded to this width on export and sliced back in the decoder graph.
+# TODO: Drop the padding once the runtime reads the width from the tensor shape.
+_RUNTIME_ENCODER_FEATURES = 1024
+
+
+@dataclasses.dataclass(frozen=True)
+class _ModelDims:
+  """Model-specific sizes, read from the loaded NeMo RNNT/TDT model.
+
+  These differ between Parakeet TDT variants (0.6B: 2-layer LSTM, 8192 tokens,
+  128 mels; 110M: 1-layer LSTM, 1024 tokens, 80 mels), so they come from the
+  NeMo config, not constants.
+  """
+
+  blank_token_id: int
+  vocab_size: int  # Without blank and durations.
+  num_layers: int  # Prediction-network LSTM layers.
+  hidden_dim: int  # Prediction-network LSTM hidden size.
+  num_mels: int
+
+  @classmethod
+  def from_nemo_model(cls, model: torch.nn.Module) -> '_ModelDims':
+    """Reads the sizes from a NeMo `EncDecRNNTModel`."""
+    decoder = model.decoder
+    return cls(
+        blank_token_id=int(decoder.blank_idx),
+        vocab_size=int(decoder.vocab_size),
+        num_layers=int(decoder.pred_rnn_layers),
+        hidden_dim=int(decoder.pred_hidden),
+        num_mels=int(model.preprocessor.featurizer.nfilt),
+    )
 
 
 class _FlattenedJointNet(torch.nn.Module):
@@ -49,6 +85,7 @@ class ParakeetTDTDecoder(torch.nn.Module):
     self._joint.joint_net = _FlattenedJointNet(self._joint.joint_net)
     # It is needed for correct inference though it's not clear why.
     self._joint.set_fuse_loss_wer(False)
+    self._encoder_features = model.joint.encoder_hidden
 
   def forward(
       self,
@@ -58,6 +95,11 @@ class ParakeetTDTDecoder(torch.nn.Module):
       cell_states: torch.Tensor,
   ) -> tuple[torch.Tensor, ...]:
     """Returns the joint network's logits and new states."""
+    if self._encoder_features < _RUNTIME_ENCODER_FEATURES:
+      # Drop the zero padding added by `ParakeetTDTEncoder`.
+      encoder_hidden_states = encoder_hidden_states[
+          :, : self._encoder_features, :
+      ]
     decoder_outputs, (hidden_states, cell_states) = self._decoder.predict(
         input_ids, (hidden_states, cell_states), add_sos=False
     )
@@ -78,6 +120,10 @@ class ParakeetTDTEncoder(torch.nn.Module):
   def forward(self, input_features: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Simplified forward() to remove unnecessary operations."""
     hidden_states, _ = self._encoder(audio_signal=input_features, length=None)
+    # See `_RUNTIME_ENCODER_FEATURES`: pad the feature axis of [B, F, T].
+    pad = _RUNTIME_ENCODER_FEATURES - hidden_states.shape[1]
+    if pad > 0:
+      hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, pad))
     return (hidden_states,)
 
 
@@ -132,17 +178,16 @@ class ParakeetTDT(asr_model.AsrModel):
 
   HF_MODEL_ID = 'nvidia/parakeet-tdt-0.6b-v3'
   NUM_DURATIONS = 5  # number of durations at the end of logits
-  BLANK_TOKEN_ID = 8192  # token ID for <blank>
 
-  # LSTM with 2 layers and 640 hidden dimensions.
-  _NUM_LAYERS = 2
-  _HIDDEN_DIM = 640
+  # Set once a NeMo model is loaded; `None` on the bare class.
+  _dims: _ModelDims | None = None
 
   def __init__(
       self, model_id: str = HF_MODEL_ID, override_transformers: bool = False
   ):
     super().__init__(override_transformers)
     import nemo.collections.asr as nemo_asr  # pylint: disable=g-import-not-at-top
+
     # Replace subsampling.MaskedConvSequential to conversion and GPU inference.
     nemo_asr.parts.submodules.subsampling.MaskedConvSequential = (
         _MaskedConvSequential
@@ -150,6 +195,7 @@ class ParakeetTDT(asr_model.AsrModel):
     model = self._load_nemo_model(nemo_asr, model_id)
     self._model = model.float().eval()
     self._replace_normalizations(self._model)
+    self._dims = _ModelDims.from_nemo_model(self._model)
     self._encoder = ParakeetTDTEncoder(self._model).eval()
     self._decoder = ParakeetTDTDecoder(self._model).eval()
     self._processor = ParakeetAsrProcessor(self._model)
@@ -177,8 +223,16 @@ class ParakeetTDT(asr_model.AsrModel):
     return nemo_asr.models.asr_model.ASRModel.from_pretrained(model_id)
 
   def get_speech2text_metadata(self, export_config):
+    # Without a loaded model (`_dims is None`) the runtime's defaults apply,
+    # which are those of parakeet-tdt-0.6b-v3.
+    overrides = {}
+    if self._dims is not None:
+      overrides = dict(
+          decode_start_token_ids=[self._dims.blank_token_id],
+          log_mel_spectrogram_config={'n_mels': self._dims.num_mels},
+      )
     return self.build_speech2text_metadata(
-        'parakeet', export_config, mel_frames_per_second=100
+        'parakeet', export_config, mel_frames_per_second=100, **overrides
     )
 
   def get_encoder(self) -> torch.nn.Module:
@@ -205,13 +259,15 @@ class ParakeetTDT(asr_model.AsrModel):
     # NeMo's RNNTDecoder LSTM expects a list of 2 tensors: (hidden, cell).
     # Each state has shape [layers, batch, hidden_dim].
     # See AbstractRNNTDecoder.predict() for more details.
-    hidden_state = torch.zeros((self._NUM_LAYERS, 1, self._HIDDEN_DIM)).float()
+    hidden_state = torch.zeros(
+        (self._dims.num_layers, 1, self._dims.hidden_dim)
+    ).float()
     # Must be a separate tensor to avoid being omitted from conversion.
     cell_state = hidden_state.clone()
     return encoder_output + (tokens, hidden_state, cell_state)
 
   def get_decode_start_token_id(self) -> int:
-    return self.BLANK_TOKEN_ID
+    return self._dims.blank_token_id
 
   def run_original_model(
       self, processed_audio: dict[str, torch.Tensor]
@@ -223,7 +279,9 @@ class ParakeetTDT(asr_model.AsrModel):
     tokens = out[0].y_sequence.unsqueeze(0).long()
     return asr_model.AsrModel.OriginalModelOutput(
         # Return fake logits as it's hard to get the raw logits from the model.
-        logits=torch.zeros((1, len(tokens), 8192), dtype=torch.float32),
+        logits=torch.zeros(
+            (1, len(tokens), self._dims.vocab_size), dtype=torch.float32
+        ),
         tokens=out[0].y_sequence.unsqueeze(0).long(),
         # timestamps=out[0].timestamp.unsqueeze(0),
     )
